@@ -10,6 +10,7 @@ Common account codes used in Norwegian bookkeeping. Fiken uses 4-digit codes. Re
 
 | Code | Name                   | Description                      |
 | ---- | ---------------------- | -------------------------------- |
+| 1070 | Utsatt skattefordel    | Deferred tax asset (konsernbidrag tax leg, loss receiver) |
 | 1301 | Aksjer i datterselskap | Investment in subsidiary         |
 | 1500 | Kundefordringer        | Accounts receivable              |
 | 1560 | Konsernfordring        | Intercompany receivable          |
@@ -20,7 +21,7 @@ Common account codes used in Norwegian bookkeeping. Fiken uses 4-digit codes. Re
 
 | Code | Name              | Description                                  |
 | ---- | ----------------- | -------------------------------------------- |
-| 2030 | Annen innskutt EK | Other paid-in equity (NOT for konsernbidrag) |
+| 2030 | Annen innskutt EK | Other paid-in equity — a DOWNSTREAM receiver books konsernbidrag (net) here |
 | 2400 | Leverandørgjeld   | Accounts payable                             |
 | 2500 | Betalbar skatt    | Tax payable                                  |
 | 2700 | Utgående MVA      | Output VAT (what you owe)                    |
@@ -68,42 +69,55 @@ Common account codes used in Norwegian bookkeeping. Fiken uses 4-digit codes. Re
 
 ## VAT/MVA Codes
 
-Fiken uses string VAT type identifiers. Amounts in the API are always **net** (before VAT) unless documented otherwise.
+⚠️ **The API has TWO separate VAT-code systems. Pick by endpoint — they are not interchangeable:**
 
-### Standard Types (most common)
+1. **String `vatType`** — used on invoice / sales / purchase / offer / order-confirmation / credit-note / product / draft **lines**.
+2. **Integer `debitVatCode` / `creditVatCode`** — used **only** on general **journal-entry** lines (`generalJournalEntries`).
+
+Line amounts are **net** (before VAT) unless a schema documents otherwise (e.g. journal-entry credit lines carry gross).
+
+### String `vatType` — Standard Types (most common)
 
 | Code     | Rate | Description                                        |
 | -------- | ---- | -------------------------------------------------- |
 | `HIGH`   | 25%  | Standard rate — most goods and services            |
-| `MEDIUM` | 15%  | Food and drink                                     |
-| `LOW`    | 12%  | Passenger transport, cinema, sports events         |
-| `NONE`   | 0%   | Exempt — no VAT (e.g., financial services, health) |
+| `MEDIUM` | 15%  | Food and drink (næringsmidler)                     |
+| `LOW`    | 12%  | Passenger transport, cinema, accommodation         |
+| `NONE`   | 0%   | No VAT / inside system but zero-rated              |
 
-### Extended Types
+### String `vatType` — Extended Types (sales)
 
-| Code            | Rate   | Description                                       |
-| --------------- | ------ | ------------------------------------------------- |
-| `RAW_FISH`      | 11.11% | Raw fish (special Norwegian rate)                 |
-| `EXEMPT`        | 0%     | Outside VAT system entirely (not just zero-rated) |
-| `OUTSIDE`       | 0%     | Reverse charge — EU/international services        |
-| `EXEMPT_IMPORT` | 0%     | Import of services from abroad (reverse charge)   |
-| `HIGH_DIRECT`   | 25%    | Direct to consumer (rare in B2B)                  |
+Authoritative sales list from the spec (`invoiceishDraftLine` / `orderLine`): `NONE, HIGH, MEDIUM, RAW_FISH, LOW, EXEMPT_IMPORT_EXPORT, EXEMPT, OUTSIDE, EXEMPT_REVERSE`.
 
-### Numeric Internal Codes
+| Code                   | Rate   | Description                                          |
+| ---------------------- | ------ | --------------------------------------------------- |
+| `RAW_FISH`             | 11.11% | Raw fish (special Norwegian rate)                   |
+| `EXEMPT`               | 0%     | Avgiftsfritt (zero-rated, inside the VAT system)    |
+| `EXEMPT_IMPORT_EXPORT` | 0%     | Exempt import/export of goods                       |
+| `OUTSIDE`              | 0%     | Outside the scope of VAT (utenfor avgiftsområdet)   |
+| `EXEMPT_REVERSE`       | 0%     | Reverse-charge / omvendt avgiftsplikt               |
 
-Fiken's OpenAPI spec also references numeric VAT codes internally:
+> ⚠️ There is **no `EXEMPT_IMPORT`** type — use `EXEMPT_IMPORT_EXPORT`. There is no `HIGH_DIRECT` for **sales**; it exists only for purchases (below).
 
-| Numeric | String Equivalent | Description          |
-| ------- | ----------------- | -------------------- |
-| 0 / 7   | —                 | No VAT               |
-| 1 / 3   | HIGH              | 25% standard         |
-| 11 / 31 | MEDIUM            | 15% food/drink       |
-| 12 / 32 | RAW_FISH          | 11.11% raw fish      |
-| 13 / 33 | LOW               | 12% transport/cinema |
-| 14      | —                 | 25% direct           |
-| 21      | —                 | Exempt import        |
+### String `vatType` — Purchase-only types
 
-In API requests, always use the **string** types (`HIGH`, `MEDIUM`, etc.), not numeric codes.
+Purchases (`orderLine` for purchases, `draftLineRequest`) accept extra values not valid for sales — use these for reverse charge, imported services, and basis-only postings:
+
+`HIGH_DIRECT`, `HIGH_BASIS`, `MEDIUM_DIRECT`, `MEDIUM_BASIS`, `NONE_IMPORT_BASIS`, `HIGH_FOREIGN_SERVICE_DEDUCTIBLE`, `HIGH_FOREIGN_SERVICE_NONDEDUCTIBLE`, `LOW_FOREIGN_SERVICE_DEDUCTIBLE`, `LOW_FOREIGN_SERVICE_NONDEDUCTIBLE`, `HIGH_PURCHASE_OF_EMISSIONSTRADING_OR_GOLD_DEDUCTIBLE`, `HIGH_PURCHASE_OF_EMISSIONSTRADING_OR_GOLD_NONDEDUCTIBLE`.
+
+### Integer VAT codes — journal entries only
+
+`generalJournalEntries` lines use **integer** `debitVatCode` / `creditVatCode` (Sticos mva-koder convention), **not** the string types. For API postings the common case is **`0` (no VAT)** — konsernbidrag and most year-end adjustments are no-VAT. The 1-series are output/utgående codes, the 3-series are input/inngående:
+
+| Numeric | ≈ Rate | Description               |
+| ------- | ------ | ------------------------- |
+| `0`     | —      | No VAT (most common here) |
+| `1`     | 25%    | Output VAT (utgående)     |
+| `3`     | 25%    | Input VAT (inngående)     |
+| `11`    | 15%    | Output VAT, food          |
+| `31`    | 15%    | Input VAT, food           |
+
+The spec states Fiken's codes are based on Sticos mva-koder. For any code beyond `0`, confirm the exact number in Fiken's **"Mva kode"** selector while creating a *Fri postering* in the web UI before posting — wrong codes corrupt the MVA-melding.
 
 ---
 

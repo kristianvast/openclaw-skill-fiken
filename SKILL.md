@@ -110,6 +110,16 @@ RESOURCE_ID=$(basename "$LOCATION")
 
 Before any POST/PUT/DELETE: show the full curl command with payload and wait for explicit "yes" / approval. This applies to invoices, contacts, journal entries, purchases, sales, credit notes, products, drafts, offers, payments, time entries, and any deletion.
 
+### Journal-entry safety protocol (the most dangerous write)
+
+The #1 catastrophic mistake is an **øre/kroner magnitude error**: amounts are in **øre**, so 1 000 NOK = `100000`. A dropped or added zero (e.g. `1000000` = 10 000 NOK) **passes validation, still balances, and silently corrupts the live ledger by 100×.** A posted (`open: false`) journal entry **cannot be deleted — only reversed with a counter-transaction** (there is no DELETE for posted journal entries). So before posting any `generalJournalEntries`:
+
+1. **Convert explicitly**: state each amount in kroner, multiply by 100, and render BOTH in the confirmation, e.g. `8935: 205 452,00 kr → 20545200 øre`.
+2. **Resolve accounts**: `GET /accounts/{code}` (or `/accounts`) and echo each account's **name** next to its code, so a wrong-but-valid account (silent misposting) is visible.
+3. **Show Σdebit = Σcredit** explicitly and confirm they match before asking for approval.
+4. **Set `"open": true`** on agent-posted entries so a mistake can be deleted instead of needing a reversing bilag. (Verify how your årsavslutning treats open entries first.)
+5. Never auto-POST — wait for an explicit "yes" on the rendered payload.
+
 ## Efficiency
 
 The embedded agent has a **limited runtime and context window**. Fiken API calls accumulate quickly.
@@ -165,25 +175,41 @@ curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/journalEntries?pag
   -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {journalEntryId, date, description}'
 
 # Create general journal entry (fri postering) — ⚠️ REQUIRES CONFIRMATION
+# Structure: a top-level "journalEntries" ARRAY; each entry carries its OWN description/date/lines.
+# VAT codes are INTEGERS (0 = no VAT), NOT strings. "amount" is the NET amount on debitAccount
+# lines and the GROSS amount on creditAccount lines — Fiken derives VAT from debit/creditVatCode.
+# Debits and credits must balance across the entry. Each line may set debitAccount, creditAccount,
+# or both. Amounts are positive øre.
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/generalJournalEntries" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
     "description": "Year-end adjustment",
-    "date": "2025-12-31",
-    "lines": [
-      {"debitAccount": "6300", "debitVatCode": "NONE", "amount": 100000},
-      {"creditAccount": "2400", "creditVatCode": "NONE", "amount": 100000}
+    "journalEntries": [
+      {
+        "description": "Year-end adjustment",
+        "date": "2025-12-31",
+        "lines": [
+          {"debitAccount": "6300", "debitVatCode": 0, "amount": 100000},
+          {"creditAccount": "2400", "creditVatCode": 0, "amount": 100000}
+        ]
+      }
     ]
   }'
 ```
 
+**⚠️ Two mistakes that return 400:** (1) placing `date`/`lines` at the top level instead of inside a `journalEntries[]` item; (2) passing VAT codes as strings (`"NONE"`). Journal-entry lines use **integer** `debitVatCode`/`creditVatCode` (`0` = no VAT, `1`/`3` = 25%, `11`/`31` = 15% — full table in `references/accounting-context.md`). Note: this integer system is **only** for journal entries; invoice/sales/purchase lines use the **string** `vatType` (`HIGH`, `NONE`, …).
+
+**Read vs write shape:** when you GET journal entries, each line is normalised to a single `account` with a **signed** `amount` (positive = debit, negative = credit) and a read-only `vatCode`. The `debitAccount`/`creditAccount`/`debitVatCode`/`creditVatCode` fields are **write-only** and appear as `null` in responses.
+
 ### Invoices
 
-**⚠️ CRITICAL — Invoice payment status**: The `settled` field on the invoice object is a **date** field that may be `null` even when the invoice IS fully paid. **Never** use `invoice.settled` alone. Instead check:
+**⚠️ CRITICAL — Invoice payment status**: The invoice object has **no top-level `settled` field**. Payment status lives on the nested `sale` object. To tell if an invoice is paid, use:
 
 - `invoice.sale.settled` — **boolean**, true if paid
 - `invoice.sale.outstandingBalance` — **integer (øre)**, `0` = fully paid (most reliable)
+
+The `?settled=true|false` query parameter filters the list server-side, but each returned invoice exposes payment status only through `sale` — never expect a `settled` field on the invoice itself.
 
 ```bash
 # List invoices with correct payment status
@@ -202,19 +228,26 @@ curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/invoices?settled=f
   | jq '[.[] | {invoiceNumber, dueDate, gross, outstanding: .sale.outstandingBalance, customer: .customer.name}]'
 
 # Create invoice draft — ⚠️ REQUIRES CONFIRMATION
+# Required: type, customerId, daysUntilDueDate. Lines use unitPrice (net øre per unit) + quantity.
+# For a cash invoice set "type": "cash_invoice". There is NO "cash" or "bankAccountCode" field —
+# set the payment account via "paymentAccount" ("1920:10001") or "bankAccountNumber".
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/invoices/drafts" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
+    "type": "invoice",
     "uuid": "'$(uuidgen)'",
     "issueDate": "2026-01-15",
     "daysUntilDueDate": 14,
     "customerId": 12345,
-    "bankAccountCode": "1920",
-    "cash": false,
-    "lines": [{"netPrice": 100000, "vatType": "HIGH", "description": "Consulting"}]
+    "paymentAccount": "1920:10001",
+    "lines": [
+      {"unitPrice": 100000, "quantity": 1, "vatType": "HIGH", "incomeAccount": "3000", "description": "Consulting"}
+    ]
   }'
 ```
+
+Invoice, offer, order-confirmation and credit-note drafts all share the **`invoiceishDraftRequest`** schema: lines are `unitPrice` (net øre per unit) × `quantity` (+ `incomeAccount`), and `type` is required (`invoice`, `cash_invoice`, `offer`, `order_confirmation`, `credit_note`). This is **different** from **sales/purchases** drafts, whose lines use `net`+`gross`+`incomeAccount`+`text` (see `references/api-endpoints.md`). Do not mix the two.
 
 ### Contacts
 
@@ -246,23 +279,28 @@ curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/bankAccounts?page=
 
 ### Konsernbidrag (Group Contributions)
 
-Tax-motivated transfer between Norwegian AS companies in a group (>90% ownership). Key accounts:
+Tax-motivated transfer between Norwegian AS companies in a group (>90% ownership). Booked with the **etter-skatt (net) method**: the P&L/equity account carries the after-tax amount (gross × 78%), the 22% tax effect is booked separately, and the **full gross** goes to the intercompany account. Key accounts:
 
-| Account | Name                  | Role                               |
-| ------- | --------------------- | ---------------------------------- |
-| 8935    | Avsatt konsernbidrag  | Giver — expense                    |
-| 8931    | Mottatt konsernbidrag | Receiver — income                  |
-| 1560    | Konsernfordring       | Intercompany receivable (receiver) |
-| 2920    | Gjeld konsern         | Intercompany payable (giver)       |
-| 2500    | Betalbar skatt        | Tax payable (adjusted both sides)  |
+| Account | Name                   | Role                                                  |
+| ------- | ---------------------- | ----------------------------------------------------- |
+| 8935    | Avsatt konsernbidrag   | Giver — expense, booked at **net** (gross × 78%)      |
+| 8931    | Mottatt konsernbidrag  | Receiver (income / upstream) — **net** (gross × 78%)  |
+| 2030    | Annen innskutt EK      | Receiver (equity / downstream) — **net** (gross × 78%)|
+| 1560    | Konsernfordring        | Intercompany receivable (receiver) — **gross**        |
+| 2920    | Gjeld konsern          | Intercompany payable (giver) — **gross**              |
+| 2500    | Betalbar skatt         | Tax effect (gross × 22%) — when the company pays current tax |
+| 1070    | Utsatt skattefordel    | Tax effect (gross × 22%) — when the company uses tax losses (DTA) |
 
-**⚠️ CRITICAL RULES**:
+**⚠️ CRITICAL RULES** (sources: Fiken hjelp, Sticos, Skatteetaten):
 
-- 8935 and 8931 are ALWAYS posted at **FULL GROSS** — the same amount on both sides
-- Do NOT split konsernbidrag 78/22 between 8931 and 2500 — the 22% tax effect is a separate consequence, not a split of the posting
-- 8935 (giver) MUST equal 8931 (receiver) in absolute amount — if they differ, the posting is WRONG
-- Always date 31.12 of the fiscal year
-- Do NOT post to 2030 (equity contributions) or 1301 (stays at investment value)
+- **Giver** posts gross × **78%** to **8935** (debit) + gross × **22%** to **2500** (debit), with the **full gross** credited to **2920**. Per Fiken hjelp: _"Legg inn totalbeløpet som er avgitt på konto 2920, og fordel beløpet for skatt og resten av beløpet på konto 8935 og 2500."_
+- Accounts **8931/8935 carry the etter-skatt (net = gross × 78%) amount — NOT the gross.** Their names are literally "konsernbidrag etter skatt". The 78/22 split is part of the posting, not a separate consequence.
+- The **gross** lives on the **intercompany** accounts (giver 2920 / receiver 1560), which net to zero once the cash is transferred.
+- **Receiver treatment has TWO independent axes** (see `references/workflows.md`):
+  1. **Direction** sets the 78% leg — subsidiary→parent (upstream) → income **8931**; parent→subsidiary (downstream) → equity **2030** (annen innskutt EK).
+  2. The receiver's **own tax position** sets the 22% leg — pays current tax → **2500**; covers it with tax losses (deferred tax asset) → **1070**. This is independent of direction: a profitable downstream subsidiary still uses 2500, not 1070.
+- **The skattemelding always uses GROSS** (brutto), no matter how it's booked. Fiken's auto-årsavslutning does NOT pick up the bilag — enter the gross manually in the skattemelding.
+- Always date 31.12 of the fiscal year. For the **giver**, a downstream (parent→subsidiary) contribution may instead be **capitalised to the investment account (13xx)** under the cost method rather than expensed via 8935 — so "always 8935 / never 1301" is not absolute. This is high-stakes, direction-sensitive accounting — **confirm the exact treatment with your revisor** before posting.
 
 **For full journal entry patterns, verification checklist, and all common mistakes → read `references/workflows.md`**
 
@@ -305,7 +343,10 @@ If the user needs any of these, tell them directly: "This requires the Fiken UI 
 ## Notes
 
 - **Token security**: Store in env var only. Never paste `$FIKEN_API_TOKEN` as a literal string.
-- **Full API reference**: https://api.fiken.no/api/v2/docs/ — interactive Swagger UI for all endpoints and schemas.
-- **Common MVA/VAT codes**: `HIGH` = 25%, `MEDIUM` = 15%, `LOW` = 12%, `NONE` = 0%. For the full VAT type table → read `references/accounting-context.md`.
+- **Full API reference**: https://api.fiken.no/api/v2/docs/ — interactive Swagger UI. The raw OpenAPI 3.0 spec (authoritative for every field/schema) is at https://api.fiken.no/api/v2/docs/swagger.yaml.
+- **VAT codes come in two systems — do not mix them**:
+  - **String `vatType`** on invoice / sales / purchase / draft / product lines: `HIGH` = 25%, `MEDIUM` = 15%, `LOW` = 12%, `NONE` = 0% (plus `RAW_FISH`, `EXEMPT`, `EXEMPT_IMPORT_EXPORT`, `OUTSIDE`, `EXEMPT_REVERSE` and purchase-only variants).
+  - **Integer `debitVatCode`/`creditVatCode`** on **journal-entry** lines only: `0` = no VAT, `1`/`3` = 25%, `11`/`31` = 15%, `13`/`33` = 12%.
+  - Full tables for both → read `references/accounting-context.md`.
 - **Common account codes**: 1920=Bank, 3000=Salgsinntekt, 6300=Kontorrekvisita. For the full Kontoplan → read `references/accounting-context.md`.
 - **For endpoints not listed above** (products, sales, purchases, credit notes, payments, inbox, offers, time tracking, etc.) → read `references/api-endpoints.md`.

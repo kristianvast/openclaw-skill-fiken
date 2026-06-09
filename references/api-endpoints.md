@@ -35,12 +35,20 @@ curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/sales?page=0&pageS
   | jq '.[] | {saleId, date, settled, settledDate, outstandingBalance}'
 
 # Create sale draft (⚠️ REQUIRES CONFIRMATION)
+# Uses the "draftRequest" schema (NOT invoiceishDraftRequest). Required: cash (bool), paid (bool), lines.
+# Date field is "invoiceIssueDate" (not "date"); customer is "contactId" (not "customerId").
+# Each line (draftLineRequest) requires: text, vatType, incomeAccount, net, gross — all in øre.
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/sales/drafts" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "date": "2026-01-15",
-    "lines": [{"netPrice": 100000, "vatType": "HIGH", "account": "3000", "description": "Sale"}]
+    "cash": false,
+    "paid": false,
+    "invoiceIssueDate": "2026-01-15",
+    "contactId": 12345,
+    "lines": [
+      {"text": "Consulting", "vatType": "HIGH", "incomeAccount": "3000", "net": 100000, "gross": 125000}
+    ]
   }'
 ```
 
@@ -53,12 +61,20 @@ curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/purchases?page=0&p
   | jq '.[] | {purchaseId, date, paid, paymentDate}'
 
 # Create purchase draft (⚠️ REQUIRES CONFIRMATION)
+# Same draftRequest schema as sales drafts. REQUIRED: cash, paid, lines.
+# "contactId" here is the supplier. Lines REQUIRE: text, vatType, incomeAccount, net, gross.
+# For purchases, "incomeAccount" holds the expense/cost account (e.g. 6300).
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/purchases/drafts" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "date": "2026-01-15",
-    "lines": [{"netPrice": 50000, "vatType": "HIGH", "account": "6300", "description": "Office supplies"}]
+    "cash": false,
+    "paid": false,
+    "invoiceIssueDate": "2026-01-15",
+    "contactId": 67890,
+    "lines": [
+      {"text": "Office supplies", "vatType": "HIGH", "incomeAccount": "6300", "net": 50000, "gross": 62500}
+    ]
   }'
 ```
 
@@ -99,18 +115,19 @@ curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/creditNote
   -d '{"invoiceId": 12345, "issueDate": "2026-01-20", "creditNoteText": "Full refund"}'
 
 # Create partial credit note (⚠️ REQUIRES CONFIRMATION)
+# Lines use unitPrice (net øre per unit) + quantity (both REQUIRED) — NOT netPrice.
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/creditNotes/partial" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"invoiceId": 12345, "issueDate": "2026-01-20", "lines": [{"netPrice": 50000, "vatType": "HIGH", "description": "Partial refund"}]}'
+  -d '{"invoiceId": 12345, "issueDate": "2026-01-20", "lines": [{"unitPrice": 50000, "quantity": 1, "vatType": "HIGH", "incomeAccount": "3000", "description": "Partial refund"}]}'
 ```
 
 ## Inbox (Document Upload)
 
 ```bash
-# List inbox documents
+# List inbox documents — response fields: documentId, name, filename, status (bool: used as documentation), createdAt
 curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/inbox?page=0&pageSize=100" \
-  -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {inboxDocumentId, name, createdDate, status}'
+  -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {documentId, name, filename, createdAt, status}'
 
 # Upload document to inbox (⚠️ REQUIRES CONFIRMATION) — supports PDF, PNG, JPG
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/inbox" \
@@ -153,19 +170,25 @@ curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/projects" 
 ## Time Tracking
 
 ```bash
-# List time entries
+# List time entries — the result nests activity/project/timeUser as OBJECTS (no flat activityId)
 curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/timeEntries?page=0&pageSize=100" \
-  -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {timeEntryId, date, hours, activityId}'
+  -H "Authorization: Bearer $FIKEN_API_TOKEN" \
+  | jq '.[] | {timeEntryId, date, hours, activity: .activity.name, project: .project.name, invoiced}'
+
+# Look up timeUserId (REQUIRED to create a time entry) and activityId
+curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/timeUsers" \
+  -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {timeUserId, name}'
 
 # Create time entry (⚠️ REQUIRES CONFIRMATION)
+# REQUIRED: date, hours, activityId, timeUserId. "hours" is a decimal number (7.5), NOT minutes.
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/timeEntries" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"date": "2026-01-15", "hours": 7.5, "activityId": 1, "projectId": 1, "description": "Frontend development"}'
+  -d '{"date": "2026-01-15", "hours": 7.5, "activityId": 1, "timeUserId": 1, "projectId": 1, "description": "Frontend development"}'
 
-# List activities
+# List activities — rate field is "hourlyRate" (øre), not "rate"
 curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/activities" \
-  -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {activityId, name, rate}'
+  -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {activityId, name, hourlyRate, billable}'
 
 # Create invoice draft from time entries (⚠️ REQUIRES CONFIRMATION)
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/timeEntries/createInvoiceDraft" \
@@ -182,14 +205,18 @@ curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/offers?page=0&page
   -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {offerId, date, net}'
 
 # Create offer draft (⚠️ REQUIRES CONFIRMATION)
+# Offer / order-confirmation / invoice / credit-note drafts all use the invoiceishDraftRequest schema:
+# REQUIRED: type, customerId, daysUntilDueDate. Use "issueDate" (not "date").
+# Lines use unitPrice (net øre per unit) × quantity (+ incomeAccount) — NOT netPrice.
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/offers/drafts" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
+    "type": "offer",
     "customerId": 12345,
-    "date": "2026-01-15",
+    "issueDate": "2026-01-15",
     "daysUntilDueDate": 30,
-    "lines": [{"netPrice": 200000, "vatType": "HIGH", "description": "Website development"}]
+    "lines": [{"unitPrice": 200000, "quantity": 1, "vatType": "HIGH", "incomeAccount": "3000", "description": "Website development"}]
   }'
 
 # Finalize draft into offer (⚠️ REQUIRES CONFIRMATION)
@@ -205,13 +232,17 @@ curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/orderConfirmations
   -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {confirmationId, date, net}'
 
 # Create order confirmation draft (⚠️ REQUIRES CONFIRMATION)
+# invoiceishDraftRequest: REQUIRED type ("order_confirmation"), customerId, daysUntilDueDate.
+# Date field is "issueDate"; lines use unitPrice (net øre) + quantity (NOT netPrice).
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/orderConfirmations/drafts" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
+    "type": "order_confirmation",
     "customerId": 12345,
-    "date": "2026-01-15",
-    "lines": [{"netPrice": 200000, "vatType": "HIGH", "description": "Confirmed order"}]
+    "issueDate": "2026-01-15",
+    "daysUntilDueDate": 14,
+    "lines": [{"unitPrice": 200000, "quantity": 1, "vatType": "HIGH", "incomeAccount": "3000", "description": "Confirmed order"}]
   }'
 
 # Convert to invoice draft (⚠️ REQUIRES CONFIRMATION)
@@ -251,24 +282,36 @@ curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/invoices/{
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/invoices/drafts/{draftId}/createInvoice" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN"
 
-# Send invoice via email/EHF (⚠️ REQUIRES CONFIRMATION)
-# Dispatch types: email, sms, ehf, letter, vipps, efaktura
+# Send invoice (⚠️ REQUIRES CONFIRMATION)
+# REQUIRED: invoiceId, method (an ARRAY), includeDocumentAttachments (bool).
+# Valid methods: email, ehf, efaktura, sms, letter, auto  (there is NO "vipps").
+#   Several methods = priority order; "auto" picks per the customer's registered details.
+# Recipient email field is "recipientEmail" (NOT "emailAddress"); "recipientName" optional.
 curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/invoices/send" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"invoiceId": 12345, "method": "email", "emailAddress": "customer@example.no"}'
+  -d '{
+    "invoiceId": 12345,
+    "method": ["email"],
+    "includeDocumentAttachments": true,
+    "recipientEmail": "customer@example.no"
+  }'
 
 # Delete a draft (⚠️ REQUIRES CONFIRMATION)
 curl -s -X DELETE "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/invoices/drafts/{draftId}" \
   -H "Authorization: Bearer $FIKEN_API_TOKEN"
 
-# Product sales report
-curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/products/salesReport" \
-  -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.[] | {productId, name, totalSold}'
+# Product sales report — POST with a REQUIRED {from,to} date range (NOT a GET).
+# Response items nest product + sold: {"product": {...}, "sold": {...}}.
+curl -s -X POST "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/products/salesReport" \
+  -H "Authorization: Bearer $FIKEN_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"from": "2026-01-01", "to": "2026-12-31"}' \
+  | jq '.[] | {product: .product.name, sold: .sold}'
 
-# Get/set invoice counter
+# Get invoice counter — response is {"value": <n>} (the counter's current base number)
 curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/invoices/counter" \
-  -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.nextInvoiceNumber'
+  -H "Authorization: Bearer $FIKEN_API_TOKEN" | jq '.value'
 
 # Customer groups
 curl -s "https://api.fiken.no/api/v2/companies/$FIKEN_COMPANY/groups" \
